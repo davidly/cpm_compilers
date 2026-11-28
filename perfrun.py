@@ -220,9 +220,14 @@ def kill_tree(p):
         pass
 
 
-def run_proc(args, cwd, env, timeout, stdin_path=None):
+def run_proc(args, cwd, env, timeout, stdin_path=None, done=None):
     """Run a command, return (output bytes, timed_out). Kills the whole process
-    tree on timeout (m.sh / m.bat start ntvcm as a child)."""
+    tree on timeout (m.sh / m.bat start ntvcm as a child). If done is given, it
+    is called with the output so far; once it returns true the command is
+    finished even if it hasn't exited, so its process tree is stopped and the
+    output is returned as not timed out."""
+    if done is not None:
+        return run_proc_until(args, cwd, env, timeout, stdin_path, done)
     if stopping.is_set():
         return b"", False
     stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
@@ -247,6 +252,81 @@ def run_proc(args, cwd, env, timeout, stdin_path=None):
         kill_tree(p)
         out, _ = p.communicate()
         return out + b"\n[perfrun: timed out]\n", True
+    finally:
+        with active_lock:
+            active_procs.discard(p)
+        if stdin_path:
+            stdin.close()
+
+
+def run_proc_until(args, cwd, env, timeout, stdin_path, done):
+    """run_proc for a command that may never exit on its own: read its output as
+    it arrives and stop it as soon as done(output) is true."""
+    if stopping.is_set():
+        return b"", False
+    stdin = open(stdin_path, "rb") if stdin_path else subprocess.DEVNULL
+    kw = {}
+    if IS_WINDOWS:
+        kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kw["start_new_session"] = True
+    try:
+        p = subprocess.Popen(args, cwd=cwd, env=env, stdin=stdin,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
+    except OSError as e:
+        if stdin_path:
+            stdin.close()
+        return ("error starting %s: %s\n" % (args[0], e)).encode(), False
+    with active_lock:
+        active_procs.add(p)
+    chunks = []
+    lock = threading.Lock()
+    arrived = threading.Event()
+
+    def reader():
+        # read1 returns whatever is available, so output is seen as it's written
+        while True:
+            data = p.stdout.read1(4096)
+            if not data:
+                break
+            with lock:
+                chunks.append(data)
+            arrived.set()
+        arrived.set()
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + timeout
+    finished = timed_out = False
+    try:
+        while True:
+            with lock:
+                out = b"".join(chunks)
+            if done(out):
+                finished = True
+                break
+            if not thread.is_alive():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            arrived.wait(min(remaining, 0.5))
+            arrived.clear()
+        if finished or timed_out:
+            kill_tree(p)
+        p.wait()
+        if finished or timed_out:
+            # A child forked while the first kill was delivered can escape it
+            # and hold the pipe open, so kill the group again. The output
+            # needed is already here, so don't wait long for the pipe to close.
+            kill_tree(p)
+            thread.join(2)
+        else:
+            thread.join()
+        with lock:
+            out = b"".join(chunks)
+        return (out + b"\n[perfrun: timed out]\n" if timed_out else out), timed_out
     finally:
         with active_lock:
             active_procs.discard(p)
@@ -383,8 +463,11 @@ class Runner:
 
     def systemz(self, b, d):
         """System/z BASIC/Z has no command-line build; drive BZ.COM with typed
-        input. BZ restarts itself after compile and then waits for input
-        forever, so the first session is stopped after 30 seconds."""
+        input. BZ restarts itself after compile and then polls for input
+        forever. It reads and discards type-ahead while compiling, so bind
+        needs a second session. The first session is stopped as soon as the
+        restart banner appears a second time (the compile is complete), or
+        after 30 seconds if it never does."""
         B = b.upper()
         for ext in (".BZO", ".BZS"):
             p = os.path.join(d, B + ext)
@@ -394,7 +477,9 @@ class Runner:
             f.write(("load %s.bas\r\nsave %s\r\ncompile %s\r\n" % (b, b, b)).encode())
         with open(os.path.join(d, "IN2.TXT"), "wb") as f:
             f.write(("bind\r\nrz\r\n%s\r\n%s\r\ndos\r\n" % (b, b)).encode())
-        out1, _ = run_proc([self.ntvcm, "-c", "BZ.COM"], d, self.env, 30, os.path.join(d, "IN1.TXT"))
+        banner = b"BASIC/Z Native Code Compiler"
+        out1, _ = run_proc([self.ntvcm, "-c", "BZ.COM"], d, self.env, 30, os.path.join(d, "IN1.TXT"),
+                           done=lambda out: out.count(banner) >= 2)
         out2, _ = run_proc([self.ntvcm, "-c", "BZ.COM"], d, self.env, self.args.timeout, os.path.join(d, "IN2.TXT"))
         return out1 + out2
 
