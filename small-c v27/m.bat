@@ -1,3 +1,5 @@
+if "%~1"=="" (echo usage: m benchmark, e.g. m sieve & exit /b 1)
+
 ntvcm cc -p %1.c >%1.out
 rem delete the first line of the output file
 more +1 %1.out >%1.mac

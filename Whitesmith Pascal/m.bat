@@ -1,5 +1,7 @@
 @echo off
 
+if "%~1"=="" (echo usage: m benchmark, e.g. m sieve & exit /b 1)
+
 ntvcm ptc -o prg.tm0 %1.pas
 ntvcm cpp -o prg.tm1 -x prg.tm0
 ntvcm cp1 -cem -b0 -n8 -u -o prg.tm2 prg.tm1

@@ -1,6 +1,8 @@
 @echo off
 setlocal
 
+if "%~1"=="" (echo usage: m benchmark, e.g. m sieve & exit /b 1)
+
 rem this modula-2 compiler requires the input filename to be in upper case
 set str=%1
 call :TOUPPERCASE str

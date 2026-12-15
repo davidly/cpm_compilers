@@ -1,5 +1,7 @@
 # I can't find documentation and I can't figure out how to generate an .int file. So this is a workaround:
 
+if [ $# -eq 0 ]; then echo "usage: ./m.sh benchmark, e.g. ./m.sh sieve" >&2; exit 1; fi
+
 str=$(tr '[a-z]' '[A-Z]' <<< $1)
 
 cp MODULA.LIB $str.LIB

@@ -1,4 +1,7 @@
 @echo off
+
+if "%~1"=="" (echo usage: m benchmark, e.g. m sieve & exit /b 1)
+
 del %1.s    2>nul
 del %1.o    2>nul
 del %1.tm1  2>nul
