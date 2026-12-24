@@ -19,7 +19,13 @@ finishes or is interrupted. Results go to perfrun_results.csv, with rows named
 exactly as in column A of the spreadsheet. A benchmark whose output doesn't
 show the expected result (e.g. 1899 primes, 6493 moves, sum 465880) is recorded as FAIL.
 
-usage: perfrun.py [-j jobs] [-t seconds] [-b benches] [-k] [--ntvcm path] [name-filter ...]
+usage: perfrun.py [-j jobs] [-t seconds] [-b benches] [-k] [--comopt] [--ntvcm path] [name-filter ...]
+
+--comopt runs ../comopt/optimize.py -O2 on each built COM before timing it
+and writes perfrun_comopt.csv. Build comopt first with m.sh on Linux or m.bat
+on Windows (from a Visual Studio x64 developer prompt), or set COMOPT_DIR to
+a built checkout. Interpreter and other non-COM rows still run, with their
+status in the notes column. Optimization errors count as FAIL.
 
 Works on Linux, macOS, and Windows (Python 3.8+). perfrun.sh and perfrun.bat
 are wrappers for this script.
@@ -220,7 +226,7 @@ def kill_tree(p):
         pass
 
 
-def run_proc(args, cwd, env, timeout, stdin_path=None, done=None):
+def run_proc(args, cwd, env, timeout, stdin_path=None, done=None, check=False):
     """Run a command, return (output bytes, timed_out). Kills the whole process
     tree on timeout (m.sh / m.bat start ntvcm as a child). If done is given, it
     is called with the output so far; once it returns true the command is
@@ -242,11 +248,15 @@ def run_proc(args, cwd, env, timeout, stdin_path=None, done=None):
     except OSError as e:
         if stdin_path:
             stdin.close()
+        if check:
+            raise
         return ("error starting %s: %s\n" % (args[0], e)).encode(), False
     with active_lock:
         active_procs.add(p)
     try:
         out, _ = p.communicate(timeout=timeout)
+        if check and p.returncode:
+            raise subprocess.CalledProcessError(p.returncode, args, output=out)
         return out, False
     except subprocess.TimeoutExpired:
         kill_tree(p)
@@ -342,6 +352,9 @@ class Runner:
         self.ntvcm = ntvcm
         self.env = dict(os.environ)
         self.env["PATH"] = os.path.dirname(ntvcm) + os.pathsep + self.env.get("PATH", "")
+        if args.comopt:
+            self.env["NTVCM"] = ntvcm
+            self.env["CPM_COMPILERS"] = root
         # Intel PL/M-80: the compiler images aren't in the ntvcm repo; they're recovered from a
         # Tymshare tape with plm80/recover.py (see plm80/README.md there)
         self.plm = None
@@ -421,6 +434,27 @@ class Runner:
                 argv, stdin_file = self.command(row.build, B)
                 build_out, _ = run_proc(argv, d, self.env, t,
                                         os.path.join(d, stdin_file) if stdin_file else None)
+
+        if self.args.comopt:
+            if row.build != "-" and (row.run == "com" or "{B}.COM" in row.run):
+                dest = os.path.join(d, "comopt-" + b)
+                try:
+                    output, timed_out = run_proc(
+                        self.args.comopt + ["-O2", com, dest], d, self.env, t, check=True)
+                    if timed_out or stopping.is_set():
+                        raise subprocess.CalledProcessError(1, self.args.comopt, output=output)
+                    os.replace(os.path.join(dest, "FAST.COM"), com)
+                    build_out += b"\n[comopt -O2]\n" + output
+                except (OSError, subprocess.CalledProcessError) as err:
+                    detail = (getattr(err, "output", None) or b"") + str(err).encode()
+                    log.append(("===== %s: %s optimization failed\n" % (row.name, B)).encode()
+                               + build_out + detail + b"\n")
+                    result["fail_" + b] = build_out[-1500:] + b"\n----- run:\n" + detail
+                    if b == "ttt":
+                        result["size"] = "FAIL"
+                    return "FAIL", detail
+            else:
+                result["notes"] = "Unoptimized (no standalone COM)"
 
         if row.run == "@m":
             out = build_out
@@ -518,9 +552,18 @@ def main():
                     help="keep the build/run logs (the binaries are still deleted)")
     ap.add_argument("--ntvcm", help="path to ntvcm (default: search the PATH"
                     + (r", then c:\ntbin" if IS_WINDOWS else "") + ")")
+    ap.add_argument("--comopt", action="store_true",
+                    help="optimize built COM files with comopt -O2 (writes perfrun_comopt.csv)")
     args = ap.parse_args()
 
     root = os.path.dirname(os.path.abspath(__file__))
+    if args.comopt:
+        folder = os.path.abspath(os.environ.get("COMOPT_DIR", os.path.join(root, "..", "comopt")))
+        script = os.path.join(folder, "optimize.py")
+        exe = os.path.join(folder, "comopt.exe" if IS_WINDOWS else "comopt")
+        if not os.path.isfile(script) or not os.path.isfile(exe):
+            ap.error("build comopt in %s (m.sh or m.bat) or set COMOPT_DIR" % folder)
+        args.comopt = [sys.executable, script]
     ntvcm = find_ntvcm(args.ntvcm)
     if not ntvcm:
         sys.exit("perfrun: can't find ntvcm; put it on the PATH or use --ntvcm")
@@ -572,7 +615,7 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
         sys.exit(130)
 
-    out_csv = os.path.join(root, "perfrun_results.csv")
+    out_csv = os.path.join(root, "perfrun_comopt.csv" if args.comopt else "perfrun_results.csv")
     with open(out_csv, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["compiler", "sieve ms", "e ms", "tm ms", "mm int ms", "mm fp ms", "ttt ms",
